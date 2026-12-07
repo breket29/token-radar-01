@@ -1,7 +1,8 @@
-// Token Radar's dashboard. It reads window.RADAR (written beside dashboard/ by
-// main.ts) and renders the ranked board, a filterable table, a per-protocol
-// detail view with the model's own inputs, the live-token view and the
-// methodology. No network: every byte it shows is in data.js.
+// Token Radar's dashboard, radar-5. It reads window.RADAR (written beside
+// dashboard/ by main.ts) and renders the ranked board, a filterable table, a
+// per-protocol detail view with the model's own inputs and its farm plan, the
+// live-token view and the methodology. No network: every byte it shows is in
+// data.js.
 //
 // The page recomputes a row's implied value from the snapshot figures and
 // checks the number board.json carries, so the page's code and the board's
@@ -10,6 +11,7 @@
 //   index.html                 the board
 //   index.html#detail=<slug>   one protocol's detail view
 //   index.html#cat=<category>  the board filtered to a category
+//   index.html#tab=method      the methodology
 (function () {
   'use strict';
 
@@ -43,14 +45,20 @@
 
   // The model in one function: the page recomputes a row from the snapshot
   // figures and checks the number board.json carries, so the page's code and
-  // the board's data are visibly the same arithmetic.
+  // the board's data are visibly the same arithmetic. radar-5 adds the
+  // dominance tilt: the largest protocol of its kind reads 1.05, the
+  // smallest 0.95, from its TVL percentile inside its own category.
+  function dominanceOf(row) {
+    var pct = row.tvl_percentile_in_category === null || row.tvl_percentile_in_category === undefined ? 50 : row.tvl_percentile_in_category;
+    return model.dominance_low + (model.dominance_high - model.dominance_low) * (pct / 100);
+  }
   function impliedOf(row) {
     var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
     var growthMult = 1 + (growth / 100) * model.growth_weight;
     var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
     var maturity = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
     var chainMult = 1 + model.chain_step * Math.min(Math.max((row.chains || []).length - 1, 0), model.chain_cap);
-    return Math.max(1, Math.round(row.tvl_usd * row.category_ratio * growthMult * maturity * chainMult));
+    return Math.max(1, Math.round(row.tvl_usd * row.category_ratio * growthMult * maturity * chainMult * dominanceOf(row)));
   }
 
   function el(tag, attrs) {
@@ -172,7 +180,10 @@
       var nameCell = el('td', null);
       nameCell.appendChild(document.createTextNode(r.name + ' '));
       if (r.watchlist) nameCell.appendChild(el('span', { 'class': 'badge watch', text: 'watchlist' }));
-      if (r.ratio_comparables === 1) nameCell.appendChild(el('span', { 'class': 'badge single', text: '1 comparable' }));
+      // radar-5: a row whose ratio comes from the size line says so plainly.
+      // No row's ratio rests on fewer than three traded names, so there is no
+      // single-comparable warning left to show.
+      if (r.ratio_tier === 'size') nameCell.appendChild(el('span', { 'class': 'badge size', text: 'size line' }));
       tr.appendChild(nameCell);
       tr.appendChild(el('td', { text: r.category || '—' }));
       var ch = (r.chains || []).slice(0, 2).join(', ');
@@ -206,6 +217,21 @@
       el('table', { 'class': 'board' }, thead, tbody));
   }
 
+  // One factor of the derivation, as a bar: how far it moves the value from 1.
+  // A bar's width is the factor's distance from 1, capped at 100%; up is
+  // green, down is amber. The category ratio is the base multiple, not a
+  // tilt, so its bar is measured against the global median instead.
+  function factorRow(label, value, mult, kind) {
+    var pct = Math.min(100, Math.abs(mult - 1) * 200);
+    var dir = mult > 1.001 ? 'up' : (mult < 0.999 ? 'down' : 'flat');
+    var fill = el('span', { 'class': 'fill ' + dir, style: 'width:' + Math.max(2, pct).toFixed(0) + '%' });
+    var bar = el('span', { 'class': 'bar' }, fill);
+    return el('div', { 'class': 'factor' },
+      el('span', { 'class': 'fl', text: label }),
+      bar,
+      el('span', { 'class': 'fv', text: value }));
+  }
+
   function renderDetail(row) {
     var recomputed = impliedOf(row);
     var match = recomputed === row.implied_value_usd;
@@ -214,48 +240,63 @@
     var age = row.age_days === null ? model.unknown_age_days : row.age_days;
     var maturity = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
     var chainMult = 1 + model.chain_step * Math.min(Math.max((row.chains || []).length - 1, 0), model.chain_cap);
+    var domMult = dominanceOf(row);
     var base = Math.round(row.tvl_usd * row.category_ratio);
     var sl = DATA.comparables.size_line;
+    var pct = row.tvl_percentile_in_category;
     var ratioNote, ratioDetail;
     if (row.ratio_tier === 'size') {
-      ratioNote = 'size line — no traded name in ' + (row.category || 'this category');
-      ratioDetail = 'log(mcap/TVL) = ' + sl.intercept.toFixed(4) + ' + ' + sl.slope.toFixed(4) + ' × log(TVL), fitted over ' + sl.n + ' traded names (r = ' + sl.correlation.toFixed(2) + '); this category\u2019s median TVL is $' + fmtUsdFull(Math.round(Math.exp(row.size_median_log_tvl || 0))) + ' (log ' + (row.size_median_log_tvl !== null ? row.size_median_log_tvl.toFixed(4) : 'n/a') + '), so the line reads ' + row.category_ratio.toFixed(4) + '×.';
+      ratioNote = 'size line — ' + row.ratio_comparables + ' traded name' + (row.ratio_comparables === 1 ? '' : 's') + ', too few to trust';
+      ratioDetail = 'log(mcap/TVL) = ' + sl.intercept.toFixed(4) + ' + ' + sl.slope.toFixed(4) + ' × log(TVL), fitted over ' + sl.n + ' traded names (r = ' + sl.correlation.toFixed(2) + '), winsorized at the 2.5th and 97.5th percentiles; this category\u2019s median TVL is $' + fmtUsdFull(Math.round(Math.exp(row.size_median_log_tvl || 0))) + ' (log ' + (row.size_median_log_tvl !== null ? row.size_median_log_tvl.toFixed(4) : 'n/a') + '), so the line reads ' + row.category_ratio.toFixed(4) + '×. The ' + row.ratio_comparables + ' traded name' + (row.ratio_comparables === 1 ? '' : 's') + ' in this category never set' + (row.ratio_comparables === 1 ? 's' : '') + ' this ratio.';
     } else {
       var shrinkPct = Math.round((1 - (row.ratio_shrink_weight === null ? 0 : row.ratio_shrink_weight)) * 100);
-      ratioNote = (row.category || 'Unknown') + ' median (' + row.ratio_comparables + ' traded name' + (row.ratio_comparables === 1 ? '' : 's') + ', shrunk ' + shrinkPct + '% toward the global median)';
-      ratioDetail = 'raw category median ' + (row.ratio_category_median !== null ? row.ratio_category_median.toFixed(4) + '×' : 'n/a') + ' with weight ' + (row.ratio_shrink_weight !== null ? row.ratio_shrink_weight.toFixed(2) : 'n/a') + ' against the global median ' + DATA.comparables.global.ratio.toFixed(4) + '× with weight ' + (row.ratio_shrink_weight !== null ? (1 - row.ratio_shrink_weight).toFixed(2) : 'n/a') + ' (log scale, prior worth ' + model.shrinkage_names + ' names).';
+      ratioNote = (row.category || 'Unknown') + ' median (' + row.ratio_comparables + ' traded names, shrunk ' + shrinkPct + '% toward the size line)';
+      ratioDetail = 'raw category median ' + (row.ratio_category_median !== null ? row.ratio_category_median.toFixed(4) + '×' : 'n/a') + ' with weight ' + (row.ratio_shrink_weight !== null ? row.ratio_shrink_weight.toFixed(2) : 'n/a') + ' against the size-line prior ' + (row.ratio_prior !== null ? row.ratio_prior.toFixed(4) + '×' : 'n/a') + ' with weight ' + (row.ratio_shrink_weight !== null ? (1 - row.ratio_shrink_weight).toFixed(2) : 'n/a') + ' (log scale, prior worth ' + model.shrinkage_names + ' names). Log-ratios are winsorized at the 2.5th and 97.5th percentiles before the median is taken.';
     }
     var math = 'TVL ' + fmtUsdFull(row.tvl_usd) + ' × ' + row.category_ratio.toFixed(4) + ' (' + ratioNote + ') = base ' + fmtUsdFull(base) + '\n' +
-      '× growth ' + growthMult.toFixed(4) + ' (7d ' + fmtPct(row.change_7d) + ') × maturity ' + maturity.toFixed(4) + ' (' + fmtAge(row.age_days) + ') × chains ' + chainMult.toFixed(2) + ' (' + (row.chains || []).length + ' chains)\n' +
+      '× growth ' + growthMult.toFixed(4) + ' (7d ' + fmtPct(row.change_7d) + ') × maturity ' + maturity.toFixed(4) + ' (' + fmtAge(row.age_days) + ') × chains ' + chainMult.toFixed(2) + ' (' + (row.chains || []).length + ' chains) × dominance ' + domMult.toFixed(3) + ' (larger than ' + (pct !== null && pct !== undefined ? pct : 'n/a') + '% of ' + (row.category || 'its category') + ')\n' +
       '= ' + fmtUsdFull(recomputed);
     var names = DATA.comparables.comparable_names[row.category || 'Unknown'] || [];
-    var compBlock = row.ratio_tier === 'size'
-      ? el('p', { 'class': 'sub', text: 'No protocol in ' + (row.category || 'this category') + ' records a traded token, so there are no names to list: the ratio comes from the size line above.' })
-      : el('div', null,
+    var compBlock;
+    if (row.ratio_tier === 'size' && names.length === 0) {
+      compBlock = el('p', { 'class': 'sub', text: 'No protocol in ' + (row.category || 'this category') + ' records a traded token, so there are no names to list: the ratio comes from the size line above.' });
+    } else if (row.ratio_tier === 'size') {
+      compBlock = el('div', null,
+        el('h3', { text: 'The traded names in this category — listed, not trusted' }),
+        el('ul', { 'class': 'names' }, names.map(function (n) {
+          return el('li', null, document.createTextNode(n.name + ' — ' + n.ratio.toFixed(4) + '× on TVL ' + fmtUsd(n.tvl_usd)));
+        })),
+        el('p', { 'class': 'sub', text: 'Only ' + row.ratio_comparables + ' traded name' + (row.ratio_comparables === 1 ? '' : 's') + ' in ' + (row.category || 'this category') + ': too few for a category median, so the ratio reads the size line and these names are shown for the reader, not as the model.' }));
+    } else {
+      compBlock = el('div', null,
         el('h3', { text: 'The traded names behind this ratio' }),
         el('ul', { 'class': 'names' }, names.map(function (n) {
           return el('li', null, document.createTextNode(n.name + ' — ' + n.ratio.toFixed(4) + '× on TVL ' + fmtUsd(n.tvl_usd)));
         })),
-        el('p', { 'class': 'sub', text: 'Largest traded names in ' + (row.category || 'this category') + ' by TVL, at most five. The median of all ' + row.ratio_comparables + ' is what the model shrinks.' }));
-    var pct = row.tvl_percentile_in_category;
-    var singleWarn = (row.ratio_tier === 'category' && row.ratio_comparables === 1 && names.length > 0)
-      ? el('p', { 'class': 'warn' }, el('b', { text: 'Single comparable — low confidence. ' }), document.createTextNode('This category\u2019s ratio rests on one traded name, ' + names[0].name + ' — ' + names[0].ratio.toFixed(4) + '× on TVL ' + fmtUsd(names[0].tvl_usd) + '. One name\u2019s multiple moves every row in this category.'))
-      : null;
+        el('p', { 'class': 'sub', text: 'Largest traded names in ' + (row.category || 'this category') + ' by TVL, at most five. The median of all ' + row.ratio_comparables + ' is what the model shrinks toward the size line.' }));
+    }
+    var factors = el('div', { 'class': 'factors' },
+      factorRow('TVL', fmtUsdFull(row.tvl_usd), 1, 'base'),
+      factorRow('Category ratio', row.category_ratio.toFixed(4) + '×', row.category_ratio / DATA.comparables.global.ratio, 'ratio'),
+      factorRow('Growth · 7d ' + fmtPct(row.change_7d), '×' + growthMult.toFixed(3), growthMult, 'tilt'),
+      factorRow('Maturity · ' + fmtAge(row.age_days), '×' + maturity.toFixed(3), maturity, 'tilt'),
+      factorRow('Chains · ' + (row.chains || []).length, '×' + chainMult.toFixed(2), chainMult, 'tilt'),
+      factorRow('Dominance · larger than ' + (pct !== null && pct !== undefined ? pct : 'n/a') + '%', '×' + domMult.toFixed(3), domMult, 'tilt'));
     var box = el('div', { 'class': 'detail' },
       el('h2', null, document.createTextNode('#' + row.rank + ' ' + row.name + ' '), el('small', { text: row.watchlist ? '· on the watchlist' : '· below the watchlist floor' })),
       el('p', { 'class': 'sub', text: (row.category || 'Uncategorised') + ' · ' + (row.chains || []).join(', ') + ' · tracked since ' + (row.listed_at || 'unknown') + ' · records no token' }),
-      singleWarn,
       el('div', { 'class': 'grid' },
         el('div', { 'class': 'cell' }, el('div', { 'class': 'k', text: 'Implied value' }), el('div', { 'class': 'v', text: fmtUsd(row.implied_value_usd) }), el('div', { 'class': 's', text: 'model ' + DATA.model_version })),
         el('div', { 'class': 'cell' }, el('div', { 'class': 'k', text: 'TVL' }), el('div', { 'class': 'v', text: fmtUsd(row.tvl_usd) }), el('div', { 'class': 's', text: '7d ' + fmtPct(row.change_7d) + (pct !== null && pct !== undefined ? ' · larger than ' + pct + '% of ' + (row.category || 'its category') : '') })),
         el('div', { 'class': 'cell' }, el('div', { 'class': 'k', text: 'Category ratio' }), el('div', { 'class': 'v', text: row.category_ratio.toFixed(4) + '×' }), el('div', { 'class': 's', text: ratioNote })),
         el('div', { 'class': 'cell' }, el('div', { 'class': 'k', text: 'Age with no token' }), el('div', { 'class': 'v', text: fmtAge(row.age_days) }), el('div', { 'class': 's', text: row.listed_at || 'listed date unknown' }))),
+      el('h3', { text: 'Farm plan — 8 steps' }),
+      el('ol', { 'class': 'steps' }, row.farm_steps.map(function (s) { return el('li', { text: s }); })),
       el('h3', { text: 'How the value is derived' }),
       el('div', { 'class': 'math' }, document.createTextNode(math + '\n'), el('span', { 'class': match ? 'ok' : 'no', text: match ? '✓ matches board.json' : '✗ differs from board.json (' + fmtUsdFull(row.implied_value_usd) + ')' })),
       el('p', { 'class': 'sub', text: ratioDetail }),
-      compBlock,
-      el('h3', { text: 'Farm plan — 7 steps' }),
-      el('ol', { 'class': 'steps' }, row.farm_steps.map(function (s) { return el('li', { text: s }); })));
+      factors,
+      compBlock);
     return box;
   }
 
@@ -263,31 +304,30 @@
     var sl = DATA.comparables.size_line;
     var cats = Object.keys(DATA.comparables.by_category).map(function (k) {
       var r = DATA.comparables.by_category[k];
-      return { cat: k, ratio: r.ratio, n: r.comparables, tier: r.tier, raw: r.category_median, medLogTvl: r.size_median_log_tvl };
+      return { cat: k, ratio: r.ratio, n: r.comparables, tier: r.tier, raw: r.category_median, prior: r.prior, medLogTvl: r.size_median_log_tvl };
     }).sort(function (a, b) { return b.ratio - a.ratio; });
     var nTier1 = cats.filter(function (c) { return c.tier === 'category'; }).length;
     var nTier2 = cats.length - nTier1;
-    var pm = DATA.comparables.by_category['Prediction Market'];
-    var pmText = (pm && pm.category_median !== null)
-      ? ('Prediction Market reads ' + pm.ratio.toFixed(2) + '× off one ' + pm.category_median.toFixed(0) + '× name, shrunk ' + Math.round((1 - (pm.shrink_weight === null ? 0 : pm.shrink_weight)) * 100) + '%')
-      : 'a category with a single traded name can still sit high';
+    var rowsInTier1 = DATA.rows.filter(function (r) { return r.ratio_tier === 'category'; }).length;
+    var rowsInTier2 = DATA.rows.length - rowsInTier1;
     var table = el('table', { 'class': 'board' },
-      el('thead', null, el('tr', null, ['Category', 'Tier', 'Ratio', 'Traded names', 'Raw median / median log TVL'].map(function (h) { return el('th', { text: h }); }))),
+      el('thead', null, el('tr', null, ['Category', 'Tier', 'Ratio', 'Traded names', 'Raw median', 'Size-line prior'].map(function (h) { return el('th', { text: h }); }))),
       el('tbody', null, cats.map(function (c) {
         return el('tr', null,
           el('td', { text: c.cat }),
           el('td', null, el('span', { 'class': c.tier === 'size' ? 'badge size' : 'badge cat', text: c.tier === 'size' ? 'size line' : 'category' })),
           el('td', { 'class': 'num', text: c.ratio.toFixed(4) + '×' }),
           el('td', { 'class': 'num', text: String(c.n) }),
-          el('td', { 'class': 'num', text: c.tier === 'size' ? ('log TVL ' + (c.medLogTvl !== null ? c.medLogTvl.toFixed(2) : 'n/a')) : ('median ' + (c.raw !== null ? c.raw.toFixed(4) + '×' : 'n/a')) }));
+          el('td', { 'class': 'num', text: c.raw !== null ? c.raw.toFixed(4) + '×' : 'n/a' }),
+          el('td', { 'class': 'num', text: c.prior !== null ? c.prior.toFixed(4) + '×' : 'n/a' }));
       })));
     return el('section', { 'class': 'method' },
       el('h2', { text: 'How the radar scores — model ' + DATA.model_version }),
       el('p', { text: 'A protocol records no token when its snapshot entry carries no market cap, no CoinGecko id and no symbol. That is what the record says, never proof it has none: a protocol on the list may still hold a token its record does not carry.' }),
-      el('p', null, document.createTextNode('Implied value = TVL × ratio × growth × maturity × chains. The ratio comes in two tiers. Tier 1 — a category with traded names reads the median of its names\u2019 log(mcap/TVL), shrunk toward the global log-median with a prior worth ' + model.shrinkage_names + ' names: one wild name cannot set a category, and a category with many names keeps almost all of its own reading. Tier 2 — a category with no traded name reads the size line, log(mcap/TVL) = ' + sl.intercept.toFixed(4) + ' + ' + sl.slope.toFixed(4) + ' × log(TVL), fitted over ' + sl.n + ' traded names (r = ' + sl.correlation.toFixed(2) + '), evaluated at the category\u2019s own median TVL: the multiple the traded universe pays at this line of business\u2019s size. ' + nTier1 + ' categories read tier 1; ' + nTier2 + ' read tier 2. Growth is the 7-day TVL change clamped to −60…+120% at half weight, maturity rises with the days run with no token up to 3 years, and each extra chain adds 2% up to 5 chains. No protocol name is special-cased.')),
+      el('p', null, document.createTextNode('Implied value = TVL × ratio × growth × maturity × chains × dominance. The ratio comes in two tiers, and the line between them is three traded names. Tier 1 — a category with three or more traded names reads the median of its names\u2019 log(mcap/TVL), shrunk toward the size line\u2019s prediction at the category\u2019s own median TVL with a prior worth ' + model.shrinkage_names + ' names: a category with many names keeps most of its own reading, and a category with exactly three leans halfway on the line. Tier 2 — a category with fewer than three traded names reads the size line itself, log(mcap/TVL) = ' + sl.intercept.toFixed(4) + ' + ' + sl.slope.toFixed(4) + ' × log(TVL), fitted over ' + sl.n + ' traded names (r = ' + sl.correlation.toFixed(2) + '), evaluated at the category\u2019s own median TVL: the multiple the traded universe pays at this line of business\u2019s size. No single name\u2019s multiple can set a category: with one or two traded names the names are listed for the reader and never enter the ratio. ' + nTier1 + ' categories read tier 1 and ' + nTier2 + ' read tier 2; on the board that is ' + rowsInTier1 + ' rows on tier 1 and ' + rowsInTier2 + ' on tier 2. Growth is the 7-day TVL change clamped to −60…+120% at half weight, maturity rises with the days run with no token up to 3 years, each extra chain adds 2% up to 5 chains, and dominance tilts the value 0.95…1.05 by the protocol\u2019s TVL percentile inside its own category. Log-ratios are winsorized at the 2.5th and 97.5th percentiles before any median or regression is taken, so one 400× or 0.001× name cannot drag a category or the line. No protocol name is special-cased.')),
       el('div', { 'class': 'tscroll' }, table),
       el('p', { text: 'The board covers all ' + DATA.watchlist_size + ' watchlist protocols and every other pre-token protocol below the $50M floor that passes the same exclusion rule: ' + DATA.early_size + ' early rows, ' + DATA.board_size + ' rows in all. Bridged, staked and exchange products are kept out, as the watchlist rule keeps them out.' }),
-      el('p', { text: 'Limits: the multiple is a comparable, not a valuation. A category whose only traded name is an outlier (' + pmText + ') can still sit high, and the size line is a one-variable regression (r = ' + sl.correlation.toFixed(2) + ') — it captures the size effect, not product quality, fees or team. Growth is a single 7-day window. Each farm plan is built from the protocol\u2019s own record — its category, its chains, its TVL and its age — with the capital, the gas on its chain and the hold time the plan states. An implied value is this model\u2019s claim about what a token would be worth if the record stayed as it is; it does not predict whether or when a token is issued.' }));
+      el('p', { text: 'Limits: the multiple is a comparable, not a valuation. The size line is a one-variable regression (r = ' + sl.correlation.toFixed(2) + ') — it captures the size effect, not product quality, fees or team. Dominance is a small tilt, not a moat: the largest protocol of its kind reads 1.05 and the smallest 0.95. Growth is a single 7-day window. Each farm plan is built from the protocol\u2019s own record — its category, its chains, its TVL, its age and its 7-day change — with the capital, the gas on its chain and the hold time the plan states. An implied value is this model\u2019s claim about what a token would be worth if the record stayed as it is; it does not predict whether or when a token is issued.' }));
   }
 
   function render() {
@@ -297,23 +337,31 @@
     var wrap = el('div', { 'class': 'wrap' });
     wrap.appendChild(el('header', { 'class': 'hero' },
       el('h1', null, document.createTextNode('Token '), el('span', { 'class': 'amber', text: 'Radar' }), document.createTextNode(' — pre-token protocols, ranked')),
-      el('p', { 'class': 'lede', text: 'Every protocol in the sealed snapshot that records no token, ranked by what its token would be worth if the record stayed as it is — and what to do to farm each one before it launches.' }),
+      el('p', { 'class': 'lede', text: 'Every protocol in the sealed snapshot that records no token, ranked by what its token would be worth if the record stayed as it is — and what to do to farm each one before it launches. No ratio rests on fewer than three traded names.' }),
       el('p', { 'class': 'meta', text: 'Snapshot ' + DATA.as_of + ' · ' + DATA.source + ' · model ' + DATA.model_version + ' · ' + DATA.rows.length + ' rows' })));
     var top = DATA.rows[0];
     var totalImplied = DATA.rows.reduce(function (s, r) { return s + r.implied_value_usd; }, 0);
     var tierCounts = DATA.rows.reduce(function (acc, r) { acc[r.ratio_tier === 'size' ? 'size' : 'category']++; return acc; }, { category: 0, size: 0 });
-    wrap.appendChild(el('div', { 'class': 'stats' },
-      statCard('Watchlist covered', DATA.watchlist_size + ' / ' + DATA.watchlist_size, 'every protocol on the floor'),
-      statCard('Board', String(DATA.board_size), DATA.early_size + ' early rows below the floor'),
-      statCard('Top implied value', fmtUsd(top ? top.implied_value_usd : 0), top ? top.name : ''),
-      statCard('Total implied value', fmtUsd(totalImplied), 'across all ' + DATA.board_size + ' rows')));
-    wrap.appendChild(el('p', { 'class': 'tiers', text: tierCounts.category + ' rows read their own category\u2019s traded names (shrunk toward the global median); ' + tierCounts.size + ' rows read the size line, their line of business having no traded name. See Methodology.' }));
-    wrap.appendChild(el('div', { 'class': 'top3' }, DATA.rows.slice(0, 3).map(function (r) {
-      return el('button', { 'class': 'top3card', onclick: function () { state.selected = r.slug; state.deepDetail = true; render(); window.scrollTo(0, 0); } },
-        el('div', { 'class': 'k', text: '#' + r.rank + ' · ' + (r.category || 'Uncategorised') }),
-        el('div', { 'class': 'v', text: r.name }),
-        el('div', { 'class': 's', text: fmtUsd(r.implied_value_usd) + ' implied · TVL ' + fmtUsd(r.tvl_usd) }));
-    })));
+    // A deep-linked detail is the page's subject, so the board-level stats
+    // and the top-3 cards step aside and the detail — value grid, farm plan,
+    // derivation — opens in the first screen.
+    var deep = state.selected && state.deepDetail;
+    if (!deep) {
+      wrap.appendChild(el('div', { 'class': 'stats' },
+        statCard('Watchlist covered', DATA.watchlist_size + ' / ' + DATA.watchlist_size, 'every protocol on the floor'),
+        statCard('Board', String(DATA.board_size), DATA.early_size + ' early rows below the floor'),
+        statCard('Top implied value', fmtUsd(top ? top.implied_value_usd : 0), top ? top.name : ''),
+        statCard('Total implied value', fmtUsd(totalImplied), 'across all ' + DATA.board_size + ' rows')));
+      wrap.appendChild(el('p', { 'class': 'tiers', text: tierCounts.category + ' rows read their own category\u2019s traded names (3 or more names, shrunk toward the size line); ' + tierCounts.size + ' rows read the size line, their line of business having too few traded names to read on its own. See Methodology.' }));
+    }
+    if (!deep) {
+      wrap.appendChild(el('div', { 'class': 'top3' }, DATA.rows.slice(0, 3).map(function (r) {
+        return el('button', { 'class': 'top3card', onclick: function () { state.selected = r.slug; state.deepDetail = true; render(); window.scrollTo(0, 0); } },
+          el('div', { 'class': 'k', text: '#' + r.rank + ' · ' + (r.category || 'Uncategorised') }),
+          el('div', { 'class': 'v', text: r.name }),
+          el('div', { 'class': 's', text: fmtUsd(r.implied_value_usd) + ' implied · TVL ' + fmtUsd(r.tvl_usd) }));
+      })));
+    }
     var tabs = el('div', { 'class': 'tabs', role: 'tablist' },
       el('button', { 'class': 'tab', role: 'tab', 'aria-selected': state.tab === 'board' ? 'true' : 'false', text: 'Pre-token board', onclick: function () { state.tab = 'board'; state.selected = null; render(); } }),
       el('button', { 'class': 'tab', role: 'tab', 'aria-selected': state.tab === 'live' ? 'true' : 'false', text: 'Live tokens (' + DATA.live_size + ')', onclick: function () { state.tab = 'live'; state.selected = null; render(); } }),

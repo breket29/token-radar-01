@@ -1,4 +1,4 @@
-// Token Radar's model, radar-4: one sealed snapshot of the protocol universe in,
+// Token Radar's model, radar-5: one sealed snapshot of the protocol universe in,
 // one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a
@@ -11,34 +11,41 @@
 // values, never mixed into the ranked board.
 //
 // Implied value follows only from the snapshot's own figures, through a
-// comparable the snapshot itself supplies:
+// comparable the snapshot itself supplies. radar-5 changes the ratio ladder
+// so no single traded name can set a category's ratio:
 //
 //   ratio        = the row's category ratio, read on a ladder:
-//                  (a) a category with traded names reads a SHRUNK
-//                  log-median: the median of its names' log(mcap/TVL),
-//                  pulled toward the global log-median with a prior worth
-//                  3 notional names, so one wild name cannot set a
-//                  category and a category with many names keeps almost
-//                  all of its own reading;
-//                  (b) a category with no traded name reads the SIZE LINE:
-//                  the OLS line of log(mcap/TVL) on log(TVL) over every
-//                  traded name in the snapshot (bigger protocols trade at
-//                  lower multiples, correlation about -0.41), at this
-//                  category's median TVL.
+//                  (a) a category with THREE OR MORE traded names reads a
+//                  SHRUNK log-median: the median of its names'
+//                  log(mcap/TVL), pulled toward the SIZE LINE's prediction
+//                  at the category's own median TVL with a prior worth 3
+//                  notional names, so a category with many names keeps
+//                  most of its own reading while a thin one leans on the
+//                  line;
+//                  (b) a category with FEWER THAN THREE traded names reads
+//                  the SIZE LINE directly: the OLS line of log(mcap/TVL)
+//                  on log(TVL) over every traded name in the snapshot
+//                  (bigger protocols trade at lower multiples,
+//                  correlation about -0.41), evaluated at this category's
+//                  median TVL. The one or two names it happens to have are
+//                  listed for the reader but never set the ratio.
 //   base         = tvl_usd x ratio
 //   growth       = clamp(change_7d, -60, 120) per cent
 //   growthMult   = 1 + (growth / 100) x GROWTH_WEIGHT
 //   maturity     = 0.6 + min(age_days, 1095) / 1095 x 0.4   (age unknown: 365)
 //   chainMult    = 1 + 0.02 x min(chains - 1, 5)
-//   implied      = max(1, round(base x growthMult x maturity x chainMult))
+//   dominance    = 0.95 + 0.10 x (the protocol's TVL percentile inside its
+//                  own category / 100): the largest protocol of its kind
+//                  reads 1.05, the smallest 0.95
+//   implied      = max(1, round(base x growthMult x maturity x chainMult
+//                  x dominance))
 //
-// A category's ratio is what the market already pays for a dollar of TVL in
-// that line of business: Dexs trade near 0.31x TVL, Lending near 0.14x, and
-// a line with too few traded names to read on its own is pulled toward the
-// snapshot's global median near 0.21x instead of taking it whole. No
-// protocol name is ever special-cased: the same function scores every row,
-// and the ratios, the prior and the size line are recomputed from the
-// snapshot on every run, so a different snapshot gives different ratios.
+// The traded names' log-ratios are winsorized at the 2.5th and 97.5th
+// percentiles before any median or regression is taken, so one 400x or
+// 0.001x name cannot drag a category or the size line. No protocol name is
+// ever special-cased: the same function scores every row, and the ratios,
+// the prior and the size line are recomputed from the snapshot on every run,
+// so a different snapshot gives different ratios.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -75,6 +82,11 @@ export interface ModelConstants {
   chain_step: number;
   chain_cap: number;
   shrinkage_names: number;
+  min_traded_names: number;
+  winsor_low: number;
+  winsor_high: number;
+  dominance_low: number;
+  dominance_high: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -87,11 +99,16 @@ export const MODEL: ModelConstants = {
   unknown_age_days: 365,
   chain_step: 0.02,
   chain_cap: 5,
-  shrinkage_names: 9,
+  shrinkage_names: 3,
+  min_traded_names: 3,
+  winsor_low: 0.025,
+  winsor_high: 0.975,
+  dominance_low: 0.95,
+  dominance_high: 1.05,
 };
 
 /** The model's version label: the dashboard names it and the page states it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** How many live-token protocols the Live view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -105,6 +122,7 @@ export interface CategoryRatio {
   shrink_weight: number | null;
   category_median: number | null;
   size_median_log_tvl: number | null;
+  prior: number | null;
 }
 
 /** The size line: log(mcap/TVL) against log(TVL) over the traded names. */
@@ -160,11 +178,14 @@ export interface BoardRow {
     ratio_tier: 'category' | 'size';
     ratio_shrink_weight: number | null;
     ratio_category_median: number | null;
+    ratio_prior: number | null;
     size_median_log_tvl: number | null;
     growth_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
     chain_multiplier: number;
+    dominance_multiplier: number;
+    dominance_pct: number | null;
     age_days: number | null;
   };
   farm_steps: string[];
@@ -190,11 +211,14 @@ export interface RadarRow {
   ratio_tier: 'category' | 'size';
   ratio_shrink_weight: number | null;
   ratio_category_median: number | null;
+  ratio_prior: number | null;
   size_median_log_tvl: number | null;
   tvl_percentile_in_category: number | null;
   growth_multiplier: number;
   maturity_multiplier: number;
   chain_multiplier: number;
+  dominance_multiplier: number;
+  dominance_pct: number | null;
   farm_steps: string[];
 }
 
@@ -248,6 +272,16 @@ function median(sorted: number[]): number {
   return (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+/** The q-th quantile of a sorted list, interpolated; the ends when it holds none. */
+function quantile(sorted: number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  const pos = q * (sorted.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return sorted[lo]!;
+  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (pos - lo);
+}
+
 /** A whole day count from `from` to `to`, clamped at zero; null when either date is absent or bad. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
@@ -279,20 +313,28 @@ export function fitSizeLine(points: { logTvl: number; logRatio: number }[]): Siz
   return { intercept: round4(intercept), slope: round4(slope), correlation: round4(correlation), n };
 }
 
+const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+
 /**
  * The comparables: for every category, a ratio read from the snapshot's own
- * traded names, and the size line for the categories that have none.
+ * traded names, and the size line for the categories too thin to read alone.
  *
- * A category with traded names reads a shrunk log-median: the median of its
- * names' log(mcap/TVL), pulled toward the global log-median with a prior
- * worth `shrinkage_names` notional names. One wild name (a 400x multiple on
- * a $6M TVL) cannot set a category on its own, and a category with many
- * names keeps almost all of its own reading.
+ * The traded names' log-ratios are winsorized at the 2.5th and 97.5th
+ * percentiles first, so one 400x or 0.001x name cannot drag a category's
+ * median or the size line. Then, for every category:
  *
- * A category with no traded name reads the size line at its own median log
- * TVL: the multiple the traded universe pays at this line of business's
- * size. The line, the prior and every ratio are recomputed from the
- * snapshot on every run.
+ *   - three or more traded names: a shrunk log-median. The median of the
+ *     names' winsorized log(mcap/TVL), pulled toward the size line's
+ *     prediction at this category's own median TVL with a prior worth 3
+ *     notional names. A category with many names keeps most of its own
+ *     reading; a category with exactly three leans halfway on the line.
+ *   - fewer than three traded names: the size line itself, evaluated at the
+ *     category's own median TVL. The one or two names it happens to have
+ *     are listed for the reader but never set the ratio: a single name's
+ *     multiple cannot move every row in its category.
+ *
+ * The line, the prior and every ratio are recomputed from the snapshot on
+ * every run.
  */
 export function categoryRatios(snapshot: Snapshot, model: ModelConstants = MODEL): Comparables {
   const perCategory = new Map<string, number[]>();
@@ -313,10 +355,12 @@ export function categoryRatios(snapshot: Snapshot, model: ModelConstants = MODEL
   }
   all.sort((a, b) => a - b);
   allLog.sort((a, b) => a - b);
+  const winsorLo = quantile(allLog, model.winsor_low);
+  const winsorHi = quantile(allLog, model.winsor_high);
+  const winsor = (x: number): number => Math.min(winsorHi, Math.max(winsorLo, x));
   const globalRatio = median(all);
-  const globalLog = median(allLog);
-  const global: CategoryRatio = { ratio: round4(globalRatio), comparables: all.length, fallback: false, tier: 'category', shrink_weight: null, category_median: round4(globalRatio), size_median_log_tvl: null };
-  const sizeLine = fitSizeLine(tradedPoints);
+  const global: CategoryRatio = { ratio: round4(globalRatio), comparables: all.length, fallback: false, tier: 'category', shrink_weight: null, category_median: round4(globalRatio), size_median_log_tvl: null, prior: null };
+  const sizeLine = fitSizeLine(tradedPoints.map((pt) => ({ logTvl: pt.logTvl, logRatio: winsor(pt.logRatio) })));
   const allLogTvls = snapshot.protocols.filter((p) => p.tvl_usd > 0).map((p) => Math.log(p.tvl_usd)).sort((a, b) => a - b);
   const globalLogTvl = median(allLogTvls);
   const byCatProtocols = new Map<string, SnapshotProtocol[]>();
@@ -328,19 +372,26 @@ export function categoryRatios(snapshot: Snapshot, model: ModelConstants = MODEL
   }
   const by_category: Record<string, CategoryRatio> = {};
   for (const [key, list] of perCategory) {
-    list.sort((a, b) => a - b);
-    const n = list.length;
-    const med = median(list);
-    const w = n / (n + model.shrinkage_names);
-    const shrunk = w * med + (1 - w) * globalLog;
-    by_category[key] = { ratio: round4(Math.exp(shrunk)), comparables: n, fallback: false, tier: 'category', shrink_weight: round4(w), category_median: round4(Math.exp(med)), size_median_log_tvl: null };
+    const winsorized = list.map(winsor).sort((a, b) => a - b);
+    const n = winsorized.length;
+    const med = median(winsorized);
+    const tvls = (byCatProtocols.get(key) ?? []).filter((p) => p.tvl_usd > 0).map((p) => Math.log(p.tvl_usd)).sort((a, b) => a - b);
+    const medLogTvl = tvls.length > 0 ? median(tvls) : globalLogTvl;
+    const prior = sizeLine.intercept + sizeLine.slope * medLogTvl;
+    if (n >= model.min_traded_names) {
+      const w = n / (n + model.shrinkage_names);
+      const shrunk = w * med + (1 - w) * prior;
+      by_category[key] = { ratio: round4(Math.exp(shrunk)), comparables: n, fallback: false, tier: 'category', shrink_weight: round4(w), category_median: round4(Math.exp(med)), size_median_log_tvl: round4(medLogTvl), prior: round4(Math.exp(prior)) };
+    } else {
+      by_category[key] = { ratio: round4(Math.exp(prior)), comparables: n, fallback: true, tier: 'size', shrink_weight: null, category_median: round4(Math.exp(med)), size_median_log_tvl: round4(medLogTvl), prior: round4(Math.exp(prior)) };
+    }
   }
   for (const [key, ps] of byCatProtocols) {
     if (by_category[key] !== undefined) continue;
     const tvls = ps.filter((p) => p.tvl_usd > 0).map((p) => Math.log(p.tvl_usd)).sort((a, b) => a - b);
     const medLogTvl = tvls.length > 0 ? median(tvls) : globalLogTvl;
     const ratio = Math.exp(sizeLine.intercept + sizeLine.slope * medLogTvl);
-    by_category[key] = { ratio: round4(ratio), comparables: 0, fallback: true, tier: 'size', shrink_weight: null, category_median: null, size_median_log_tvl: round4(medLogTvl) };
+    by_category[key] = { ratio: round4(ratio), comparables: 0, fallback: true, tier: 'size', shrink_weight: null, category_median: null, size_median_log_tvl: round4(medLogTvl), prior: round4(ratio) };
   }
   const comparable_names: Record<string, ComparableName[]> = {};
   for (const p of snapshot.protocols) {
@@ -371,8 +422,9 @@ export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
   comparables: Comparables,
+  dominancePct: number | null,
   model: ModelConstants = MODEL,
-): { implied: number; ratio: CategoryRatio; growthPct: number; growthMult: number; maturityMult: number; chainMult: number; age: number | null } {
+): { implied: number; ratio: CategoryRatio; growthPct: number; growthMult: number; maturityMult: number; chainMult: number; dominanceMult: number; dominancePct: number | null; age: number | null } {
   const ratio = ratioFor(protocol, comparables);
   const age = ageDays(asOf, protocol.listed_at);
   const rawGrowth = finite(protocol.change_7d, 0);
@@ -382,9 +434,11 @@ export function impliedValue(
   const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
   const chainCount = Math.max(0, protocol.chains.length - 1);
   const chainMult = 1 + model.chain_step * Math.min(chainCount, model.chain_cap);
+  const pct = dominancePct === null ? 50 : dominancePct;
+  const dominanceMult = model.dominance_low + (model.dominance_high - model.dominance_low) * (pct / 100);
   const base = protocol.tvl_usd * ratio.ratio;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * chainMult));
-  return { implied, ratio, growthPct, growthMult, maturityMult, chainMult, age };
+  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * chainMult * dominanceMult));
+  return { implied, ratio, growthPct, growthMult, maturityMult, chainMult, dominanceMult, dominancePct, age };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -421,9 +475,32 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
   return new Map(protocols.map((p) => [p.slug, p]));
 }
 
+/** Every protocol's TVL, sorted, per category: the dominance percentile's raw material. */
+export function categoryTvlLists(snapshot: Snapshot): Map<string, number[]> {
+  const catTvls = new Map<string, number[]>();
+  for (const p of snapshot.protocols) {
+    const key = p.category ?? 'Unknown';
+    const list = catTvls.get(key) ?? [];
+    list.push(p.tvl_usd);
+    catTvls.set(key, list);
+  }
+  for (const list of catTvls.values()) list.sort((a, b) => a - b);
+  return catTvls;
+}
+
+/** A protocol's TVL percentile inside its own category, 0..100; null when the category is empty. */
+export function tvlPercentileOf(p: SnapshotProtocol, catTvls: Map<string, number[]>): number | null {
+  const list = catTvls.get(p.category ?? 'Unknown');
+  if (list === undefined || list.length === 0) return null;
+  let atOrBelow = 0;
+  for (const t of list) if (t <= p.tvl_usd) atOrBelow++;
+  return Math.round((atOrBelow / list.length) * 100);
+}
+
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const comparables = categoryRatios(snapshot, model);
+  const catTvls = categoryTvlLists(snapshot);
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug it names, even one the snapshot
@@ -443,7 +520,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   }
 
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, comparables, model);
+    const v = impliedValue(p, snapshot.as_of, comparables, tvlPercentileOf(p, catTvls), model);
     return { p, ...v };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -469,18 +546,19 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       ratio_tier: s.ratio.tier,
       ratio_shrink_weight: s.ratio.shrink_weight,
       ratio_category_median: s.ratio.category_median,
+      ratio_prior: s.ratio.prior,
       size_median_log_tvl: s.ratio.size_median_log_tvl,
       growth_pct: s.growthPct,
       growth_multiplier: round4(s.growthMult),
       maturity_multiplier: round4(s.maturityMult),
       chain_multiplier: round4(s.chainMult),
+      dominance_multiplier: round4(s.dominanceMult),
+      dominance_pct: s.dominancePct,
       age_days: s.age,
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
 }
-
-const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
 /** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
 export function stepText(step: FarmStep): string {
@@ -528,13 +606,17 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
   if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm')) return `Provide $${capital} of liquidity to ${name}'s main pool on ${chain} in a narrow range and keep the position open.`;
   if (c.includes('bridge')) return `Bridge $${capital} of USDC to ${chain} through ${name} and use the bridged funds in its app.`;
   if (c.includes('staking') || c.includes('restak')) return `Stake $${capital} of the chain's staking asset through ${name} and keep the receipt token.`;
-  if (c.includes('perpetual') || c.includes('derivative')) return `Deposit $${capital} of USDC as margin on ${name} and open one small hedged position.`;
+  if (c.includes('perpetual') || c.includes('derivative') || c.includes('options')) return `Deposit $${capital} of USDC as margin on ${name} and open one small hedged position.`;
   if (c.includes('prediction')) return `Fund $${capital} and place one market position on ${name}.`;
   if (c.includes('curator') || c.includes('allocator') || c.includes('risk')) return `Deposit $${capital} into a ${name} vault on ${chain} and keep the shares for the full term.`;
   if (c.includes('stable')) return `Mint or deposit $${capital} of the stable asset through ${name} on ${chain}.`;
   if (c.includes('rwa')) return `Mint $${capital} of the protocol's yield-bearing asset on ${chain} and hold it.`;
   if (c.includes('insurance')) return `Buy $${capital} of cover from ${name} on ${chain} and keep the policy active.`;
   if (c.includes('launchpad')) return `Commit $${capital} to ${name}'s next launch on ${chain} and complete its tasks.`;
+  if (c.includes('payment') || c.includes('card')) return `Pay $${capital} through ${name} on ${chain} for a real purchase and keep the receipt.`;
+  if (c.includes('farm')) return `Deposit $${capital} of USDC into ${name}'s farm on ${chain} and keep the position open.`;
+  if (c.includes('governance')) return `Lock $${capital} of the chain's asset in ${name}'s governance vault on ${chain} and vote once.`;
+  if (c.includes('chain') || c.includes('anchor')) return `Bridge $${capital} of USDC to ${name}'s chain and use it in one app built on it.`;
   return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
 }
 
@@ -542,18 +624,56 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
 function secondActionFor(p: SnapshotProtocol, capital: number, chain: string): string {
   const c = (p.category ?? '').toLowerCase();
   const name = p.name;
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return `Swap $${Math.max(10, Math.floor(capital / 5))} through ${name}'s own market on ${chain} so the wallet shows two action types.`;
-  if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm')) return `Swap $${Math.max(10, Math.floor(capital / 5))} through ${name} on ${chain} and leave the receipt in the wallet.`;
-  if (c.includes('perpetual') || c.includes('derivative')) return `Close the hedge on ${name} and open a fresh one half its size, so the wallet shows repeated use.`;
-  if (c.includes('curator') || c.includes('allocator') || c.includes('risk')) return `Move $${Math.max(10, Math.floor(capital / 5))} between two ${name} vaults on ${chain} and keep the shares.`;
+  const small = Math.max(10, Math.floor(capital / 5));
+  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return `Swap $${small} through ${name}'s own market on ${chain} so the wallet shows two action types.`;
+  if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm')) return `Swap $${small} through ${name} on ${chain} and leave the receipt in the wallet.`;
+  if (c.includes('perpetual') || c.includes('derivative') || c.includes('options')) return `Close the hedge on ${name} and open a fresh one half its size, so the wallet shows repeated use.`;
+  if (c.includes('curator') || c.includes('allocator') || c.includes('risk')) return `Move $${small} between two ${name} vaults on ${chain} and keep the shares.`;
   if (c.includes('rwa')) return `Redeem a small part of the position on ${name} and re-mint it, so the wallet shows repeated use.`;
+  if (c.includes('bridge')) return `Bridge $${small} back through ${name} on a second chain, so the wallet shows both directions.`;
+  if (c.includes('staking') || c.includes('restak')) return `Unstake a small part of the position on ${name} and re-stake it, so the wallet shows repeated use.`;
+  if (c.includes('prediction')) return `Settle one market on ${name} and place a second small position in a different market.`;
   return `Vote once in ${name}'s governance or community poll on ${chain}, if one is open, and keep the receipt.`;
 }
 
+/** The risk step: what the protocol's own 7-day TVL change says about how much to risk now. */
+function riskStepFor(p: SnapshotProtocol, capital: number): FarmStep {
+  const change = p.change_7d;
+  const half = Math.max(25, Math.floor(capital / 2));
+  if (change === null) {
+    return {
+      text: `The snapshot carries no 7-day change for ${p.name}: farm the planned $${capital} and re-check the protocol's own page in 2 weeks before adding more.`,
+      cost: `$${capital} of capital`,
+      time: '10 minutes to check, 2 weeks to re-check',
+    };
+  }
+  if (change <= -5) {
+    return {
+      text: `TVL fell ${Math.abs(change).toFixed(1)}% in the last 7 days: farm with half the usual capital ($${half}) and re-check the protocol's page in 2 weeks before adding more.`,
+      cost: `$${half} of capital`,
+      time: '10 minutes to check, 2 weeks to re-check',
+    };
+  }
+  if (change >= 10) {
+    return {
+      text: `TVL rose ${change.toFixed(1)}% in the last 7 days: the window is active, but do not chase it with more than the planned $${capital}; momentum fades fast.`,
+      cost: `$${capital} of capital`,
+      time: '10 minutes to check, 2 weeks to re-check',
+    };
+  }
+  return {
+    text: `TVL moved ${change >= 0 ? '+' : ''}${change.toFixed(1)}% in the last 7 days: nothing in the last week changes the plan, so farm the planned $${capital} and re-check in 2 weeks.`,
+    cost: `$${capital} of capital`,
+    time: '10 minutes to check, 2 weeks to re-check',
+  };
+}
+
 /**
- * A protocol's farm plan: seven steps, each an action with a cost and a
+ * A protocol's farm plan: eight steps, each an action with a cost and a
  * time. The plan is derived from the protocol's own record (category,
- * chains, TVL, age), never from a hand-written list of names.
+ * chains, TVL, age, 7-day change), never from a hand-written list of names.
+ * The fourth step is the risk step: it reads the protocol's own 7-day TVL
+ * change and says how much capital that change justifies right now.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
@@ -576,6 +696,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       cost: `about $${Math.max(10, Math.floor(capital / 5))} moved and ${gas}`,
       time: '10 minutes',
     },
+    riskStepFor(p, capital),
     {
       text: `Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.`,
       cost: `${gas} a week`,
@@ -637,11 +758,14 @@ export function radarRow(row: BoardRow, watchlist: Set<string>, tvlPercentile: n
     ratio_tier: row.model.ratio_tier,
     ratio_shrink_weight: row.model.ratio_shrink_weight,
     ratio_category_median: row.model.ratio_category_median,
+    ratio_prior: row.model.ratio_prior,
     size_median_log_tvl: row.model.size_median_log_tvl,
     tvl_percentile_in_category: tvlPercentile,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     chain_multiplier: row.model.chain_multiplier,
+    dominance_multiplier: row.model.dominance_multiplier,
+    dominance_pct: row.model.dominance_pct,
     farm_steps: row.farm_steps,
   };
 }
@@ -652,23 +776,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const comparables = categoryRatios(snapshot, model);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
-  // A row's TVL percentile inside its own category, over every protocol the
-  // snapshot carries in it: where this protocol sits among its own kind.
-  const catTvls = new Map<string, number[]>();
-  for (const p of snapshot.protocols) {
-    const key = p.category ?? 'Unknown';
-    const list = catTvls.get(key) ?? [];
-    list.push(p.tvl_usd);
-    catTvls.set(key, list);
-  }
-  for (const list of catTvls.values()) list.sort((a, b) => a - b);
-  const percentileOf = (row: BoardRow): number | null => {
-    const list = catTvls.get(row.category ?? 'Unknown');
-    if (list === undefined || list.length === 0) return null;
-    let atOrBelow = 0;
-    for (const t of list) if (t <= row.tvl_usd) atOrBelow++;
-    return Math.round((atOrBelow / list.length) * 100);
-  };
+  const catTvls = categoryTvlLists(snapshot);
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -680,7 +788,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     board_size: board.length,
     early_size: early,
     live_size: live.length,
-    rows: board.map((r) => radarRow(r, new Set(snapshot.watchlist), percentileOf(r))),
+    rows: board.map((r) => radarRow(r, new Set(snapshot.watchlist), tvlPercentileOf(r, catTvls))),
     live,
   };
   return { board, radar };

@@ -1,12 +1,16 @@
 // Token Radar's entrypoint (Node 22, standard library only).
 //
 // Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>),
-// scores every pre-token protocol with the radar-4 model in lib/model.ts,
+// scores every pre-token protocol with the radar-5 model in lib/model.ts,
 // writes the ranked board to /output/board.json, writes the dashboard's data
 // beside it as data.js, copies this repository's dashboard/ and screenshots/
 // to /output, and writes /output/dossier.json with the vendored make.fun
 // library. The dossier is written last: the scorer rebuilds it from the same
 // /output and compares bytes, so nothing may change after it.
+//
+// After writing, the entrypoint re-reads the board it wrote, re-runs the
+// gate check on the parsed rows, and confirms the dossier fits its 1.5 MiB
+// cap, so a bad write fails loudly here instead of at the scorer.
 //
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../token-radar-01-kit/input/snapshot.json
@@ -21,6 +25,7 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 
 /** The scorer's own caps: the text cap shapes the bytes, the rest refuse. */
 const TEXT_MAX_BYTES = 65_536;
+const DOSSIER_MAX_BYTES = 1_572_864;
 const SCREENSHOT_MAX = 4;
 const SCREENSHOT_MAX_BYTES = 524_288;
 const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
@@ -90,9 +95,33 @@ if (shots.length > SCREENSHOT_MAX) {
 }
 
 // The dossier is written last: the scorer rebuilds it from this /output and compares bytes.
-writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: { max: SCREENSHOT_MAX, max_bytes: SCREENSHOT_MAX_BYTES }, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
+// A second build from the same /output must produce the same bytes, or the
+// dossier is not deterministic and the scorer's comparison would fail.
+const dossierCaps = { text_max_bytes: TEXT_MAX_BYTES, screenshots: { max: SCREENSHOT_MAX, max_bytes: SCREENSHOT_MAX_BYTES }, dashboard: { max_files: 400, max_bytes: 4_194_304 } };
+const dossierText = buildDossier(out, dossierCaps);
+writeFileSync(join(out, 'dossier.json'), dossierText);
+const dossierAgain = buildDossier(out, dossierCaps);
+if (!Buffer.from(dossierAgain).equals(Buffer.from(dossierText))) {
+  process.stderr.write(`token radar: the dossier is not deterministic: two builds from the same /output differ\n`);
+  process.exit(1);
+}
+
+// Verify what was written: re-read the board from disk and re-run the gate
+// on the parsed rows, and confirm the dossier fits its cap.
+const writtenBoard = JSON.parse(readFileSync(join(out, 'board.json'), 'utf8')) as { rows: typeof board };
+const writtenIssue = boardIssue(writtenBoard.rows, snapshot);
+if (writtenIssue !== null) {
+  process.stderr.write(`token radar: the board written to ${join(out, 'board.json')} fails the gate on re-read: ${writtenIssue}\n`);
+  process.exit(1);
+}
+const dossierBytes = statSync(join(out, 'dossier.json')).size;
+if (dossierBytes > DOSSIER_MAX_BYTES) {
+  process.stderr.write(`token radar: ${join(out, 'dossier.json')} is ${dossierBytes} bytes, over the ${DOSSIER_MAX_BYTES} byte cap\n`);
+  process.exit(1);
+}
 
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
+    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n` +
+    `token radar: verified on re-read: ${writtenBoard.rows.length} rows, gate clean, dossier ${dossierBytes} bytes\n`,
 );
